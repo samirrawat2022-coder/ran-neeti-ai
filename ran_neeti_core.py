@@ -268,10 +268,10 @@ def resolve_gemini_config(
         model = DEFAULT_GEMINI_MODEL
     elif raw_model in DEPRECATED_GEMINI_MODELS:
         warning = (
-            f"Configured model '{raw_model}' may be unavailable for newer API keys; "
-            f"consider switching to '{DEFAULT_GEMINI_MODEL}'."
+            f"Configured model '{raw_model}' is deprecated for newer keys; "
+            f"automatically switched to '{DEFAULT_GEMINI_MODEL}'."
         )
-        model = raw_model
+        model = DEFAULT_GEMINI_MODEL
     else:
         model = raw_model
 
@@ -933,7 +933,7 @@ def format_report_markdown(rep: dict[str, Any]) -> str:
         f"- **Arena:** {rep['type']}",
         f"- **Domain / Category:** {rep['sport']}",
         f"- **Generated:** {rep['time']}",
-        f"- **Model:** {rep.get('model', 'gemini-2.5-flash')}",
+        f"- **Model:** {rep.get('model', DEFAULT_GEMINI_MODEL)}",
         "",
         rep["text"],
     ]
