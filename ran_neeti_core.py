@@ -13,12 +13,14 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 SUPPORTED_GEMINI_MODELS = [
-    "gemini-2.5-flash",
-    "gemini-2.5-pro",
-    "gemini-2.0-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3.8-flash",
+    "gemini-flash-latest",
 ]
+DEPRECATED_GEMINI_MODELS = {"gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"}
 
 SPORTS: dict[str, str] = {
     "Football / Soccer": "⚽",
@@ -264,12 +266,12 @@ def resolve_gemini_config(
     warning = ""
     if not raw_model:
         model = DEFAULT_GEMINI_MODEL
-    elif raw_model not in SUPPORTED_GEMINI_MODELS:
+    elif raw_model in DEPRECATED_GEMINI_MODELS:
         warning = (
-            f"Configured model '{raw_model}' is not in the verified list "
-            f"({', '.join(SUPPORTED_GEMINI_MODELS)}); defaulting to '{DEFAULT_GEMINI_MODEL}'."
+            f"Configured model '{raw_model}' may be unavailable for newer API keys; "
+            f"consider switching to '{DEFAULT_GEMINI_MODEL}'."
         )
-        model = DEFAULT_GEMINI_MODEL
+        model = raw_model
     else:
         model = raw_model
 
@@ -279,6 +281,13 @@ def resolve_gemini_config(
         "model": model,
         "warning": warning,
     }
+
+
+def _generation_config(model: str, max_tokens: int, temperature: float | None = None) -> dict[str, Any]:
+    cfg: dict[str, Any] = {"maxOutputTokens": max_tokens}
+    if temperature is not None and "flash-lite" not in model.lower():
+        cfg["temperature"] = temperature
+    return cfg
 
 
 def _extract_gemini_error(resp: requests.Response) -> str:
@@ -313,13 +322,13 @@ def test_gemini_connection(
     headers = {"Content-Type": "application/json", "x-goog-api-key": clean_key}
     base_body: dict[str, Any] = {
         "contents": [{"role": "user", "parts": [{"text": "Reply with exactly: CONNECTION_OK"}]}],
-        "generationConfig": {"temperature": 0.0, "maxOutputTokens": 24},
+        "generationConfig": _generation_config(model, max_tokens=24),
     }
     if use_grounding:
         base_body["tools"] = [{"google_search": {}}]
 
     try:
-        resp = requests.post(url, headers=headers, json=base_body, timeout=20)
+        resp = requests.post(url, headers=headers, json=base_body, timeout=30)
         if resp.ok:
             return {
                 "ok": True,
@@ -331,25 +340,28 @@ def test_gemini_connection(
             }
 
         err_msg = _extract_gemini_error(resp)
-        # If grounding failed with 400, verify whether the base key+model works without grounding.
-        if use_grounding and resp.status_code == 400:
+        # If grounding failed with 400/403/429 (e.g. free-tier search quota), verify base key+model works.
+        if use_grounding and resp.status_code in (400, 403, 429):
             no_tool_body = {k: v for k, v in base_body.items() if k != "tools"}
-            retry = requests.post(url, headers=headers, json=no_tool_body, timeout=20)
+            retry = requests.post(url, headers=headers, json=no_tool_body, timeout=30)
             if retry.ok:
                 return {
                     "ok": True,
                     "status_code": retry.status_code,
                     "model": model,
                     "grounding_ok": False,
-                    "message": f"Connected to {model} (without Google Search grounding)",
-                    "detail": f"Base Gemini call succeeded, but grounding returned: {err_msg}",
+                    "message": f"Connected to {model} (Standard mode; Search grounding unavailable)",
+                    "detail": (
+                        f"API key works! Google Search grounding returned HTTP {resp.status_code} ({err_msg[:120]}), "
+                        "so reports will automatically run using Gemini's standard mode."
+                    ),
                 }
 
         hint = "Check your Gemini API key, model access, and quota in Google AI Studio."
         if resp.status_code in (400, 401, 403):
             hint = "Verify GEMINI_API_KEY has no extra spaces/newlines and is active in Google AI Studio."
         elif resp.status_code == 404:
-            hint = f"Model '{model}' was not found or is unavailable for this key. Try '{DEFAULT_GEMINI_MODEL}'."
+            hint = f"Model '{model}' is unavailable for this key. Switch to '{DEFAULT_GEMINI_MODEL}'."
         elif resp.status_code == 429:
             hint = "Rate limit or quota exceeded for this API key. Wait briefly or check AI Studio quota."
 
@@ -667,7 +679,7 @@ def grounded_analysis(
     model: str = DEFAULT_GEMINI_MODEL,
     use_grounding: bool = True,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Call Gemini generateContent API with optional Google Search grounding."""
+    """Call Gemini generateContent API with optional Google Search grounding and safe fallbacks."""
     clean_key = _clean_secret(api_key)
     if not clean_key:
         return None, (
@@ -675,28 +687,37 @@ def grounded_analysis(
             "or paste a temporary session key in the sidebar."
         )
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     headers = {"Content-Type": "application/json", "x-goog-api-key": clean_key}
-    body: dict[str, Any] = {
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.35, "maxOutputTokens": 2600},
-    }
-    if use_grounding:
-        body["tools"] = [{"google_search": {}}]
+    notes: list[str] = []
 
+    def _post(target_model: str, with_grounding: bool) -> requests.Response:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{target_model}:generateContent"
+        body: dict[str, Any] = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": _generation_config(target_model, max_tokens=2600, temperature=0.35),
+        }
+        if with_grounding:
+            body["tools"] = [{"google_search": {}}]
+        return requests.post(url, headers=headers, json=body, timeout=55)
+
+    active_model = model
     try:
-        resp = requests.post(url, headers=headers, json=body, timeout=55)
-        grounding_fallback_note = ""
+        resp = _post(active_model, use_grounding)
 
-        # If Google Search grounding tool is rejected on this key/model, retry cleanly without tool.
-        if not resp.ok and use_grounding and resp.status_code == 400:
-            no_tool_body = {k: v for k, v in body.items() if k != "tools"}
-            retry = requests.post(url, headers=headers, json=no_tool_body, timeout=55)
+        # If configured model is unavailable (404), fall back to DEFAULT_GEMINI_MODEL.
+        if resp.status_code == 404 and active_model != DEFAULT_GEMINI_MODEL:
+            notes.append(f"Model '{active_model}' was unavailable (404); switched automatically to '{DEFAULT_GEMINI_MODEL}'.")
+            active_model = DEFAULT_GEMINI_MODEL
+            resp = _post(active_model, use_grounding)
+
+        # If Google Search grounding tool is rejected or has 0 free-tier quota (400/403/429), retry cleanly without tool.
+        if not resp.ok and use_grounding and resp.status_code in (400, 403, 429):
+            retry = _post(active_model, False)
             if retry.ok:
                 resp = retry
-                grounding_fallback_note = (
-                    "Note: Google Search grounding was unavailable for this API configuration, "
-                    "so this analysis ran without live web-search tool grounding."
+                notes.append(
+                    "Google Search grounding was unavailable or out of quota on this API tier, "
+                    "so this analysis ran using standard Gemini generation without live web search."
                 )
 
         if not resp.ok:
@@ -704,7 +725,7 @@ def grounded_analysis(
             if resp.status_code in (400, 401, 403):
                 return None, f"Authentication or request error ({resp.status_code}): {err_msg}"
             if resp.status_code == 404:
-                return None, f"Model '{model}' unavailable (404): {err_msg}. Try '{DEFAULT_GEMINI_MODEL}'."
+                return None, f"Model '{active_model}' unavailable (404): {err_msg}."
             if resp.status_code == 429:
                 return None, f"API quota / rate limit reached (429): {err_msg}. Please wait and retry."
             return None, f"AI research request failed ({resp.status_code}): {err_msg}"
@@ -738,11 +759,14 @@ def grounded_analysis(
             "text": text,
             "sources": sources,
             "search_queries": search_queries,
-            "model": model,
-            "grounding_note": grounding_fallback_note,
+            "model": active_model,
+            "grounding_note": " ".join(notes),
         }, None
     except requests.Timeout:
-        return None, "The AI service timed out after 55 seconds. Please try again."
+        return None, (
+            f"The AI service ({active_model}) timed out after 55 seconds. "
+            "Try switching to 'gemini-3.5-flash-lite' in the sidebar for faster responses."
+        )
     except Exception as exc:
         return None, f"Could not reach the AI service ({type(exc).__name__}). Try again later."
 

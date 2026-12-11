@@ -516,7 +516,7 @@ if "selected_sport" not in st.session_state:
 if "session_api_key" not in st.session_state:
     st.session_state.session_api_key = ""
 if "session_model" not in st.session_state:
-    st.session_state.session_model = DEFAULT_GEMINI_MODEL
+    st.session_state.session_model = resolve_gemini_config(secrets_obj=st.secrets)["model"]
 if "use_grounding" not in st.session_state:
     st.session_state.use_grounding = True
 if "conn_test_result" not in st.session_state:
@@ -568,11 +568,14 @@ with st.sidebar:
             placeholder="AIza... (kept in browser session only)",
             help="Use for quick testing without editing Streamlit Secrets.",
         )
+        model_options = list(SUPPORTED_GEMINI_MODELS)
+        if st.session_state.session_model and st.session_state.session_model not in model_options:
+            model_options.insert(0, st.session_state.session_model)
         st.selectbox(
             "Gemini Model",
-            SUPPORTED_GEMINI_MODELS,
+            model_options,
             key="session_model",
-            help="Use gemini-2.5-flash for fast search-grounded analysis.",
+            help="Use gemini-3.5-flash-lite (recommended fast default) or gemini-3.8-flash.",
         )
         st.checkbox("Enable Google Search grounding", key="use_grounding")
 
@@ -1149,7 +1152,7 @@ elif page == "About RAN-NEETI":
     st.markdown("#### Configure Gemini API Key (Streamlit Cloud Secrets)")
     st.write("Create a Gemini API key in Google AI Studio, then paste these exact lines into Streamlit Cloud → App settings → Secrets:")
     st.code(
-        'GEMINI_API_KEY = "paste_your_private_key_here"\nGEMINI_MODEL = "gemini-2.5-flash"',
+        'GEMINI_API_KEY = "paste_your_private_key_here"\nGEMINI_MODEL = "gemini-3.5-flash-lite"',
         language="toml",
     )
     st.caption("Important: Keep GEMINI_API_KEY on one line inside double quotes, and never commit your real key to GitHub.")
