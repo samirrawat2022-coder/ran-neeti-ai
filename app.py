@@ -22,12 +22,14 @@ from ran_neeti_core import (
     SUPPORTED_GEMINI_MODELS,
     build_demo_report,
     build_prompt,
+    fetch_image_bytes,
     format_report_html,
     format_report_markdown,
     grounded_analysis,
     parse_metrics_from_report,
     resolve_entity_candidates,
     resolve_gemini_config,
+    resolve_move_visuals,
     test_gemini_connection,
 )
 
@@ -62,6 +64,35 @@ def cached_grounded_analysis(
     use_grounding: bool,
 ) -> tuple[dict[str, Any] | None, str | None]:
     return grounded_analysis(prompt=prompt, api_key=api_key, model=model, use_grounding=use_grounding)
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def cached_image_bytes(url: str) -> bytes | None:
+    return fetch_image_bytes(url)
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def cached_move_visuals(
+    mode: str,
+    domain: str,
+    a_name: str,
+    b_name: str,
+    metrics_json: str,
+    a_resolved: dict[str, str] | None,
+    b_resolved: dict[str, str] | None,
+) -> dict[str, list[dict[str, str]]]:
+    import json as _json
+
+    metrics_obj = _json.loads(metrics_json) if metrics_json else {}
+    return resolve_move_visuals(
+        mode=mode,
+        domain=domain,
+        a_name=a_name,
+        b_name=b_name,
+        metrics=metrics_obj,
+        a_resolved=a_resolved,
+        b_resolved=b_resolved,
+    )
 
 
 def inject_styles() -> None:
@@ -394,6 +425,33 @@ def render_versus_stage(
     return aa, bb
 
 
+def _render_move_card(card: dict[str, str], corner_cls: str, side_tag: str) -> None:
+    st.markdown(f"<div class='{corner_cls}'>", unsafe_allow_html=True)
+    st.markdown(
+        f"<div class='kicker'>{html.escape(side_tag)} · {html.escape(card.get('actor', ''))}</div>",
+        unsafe_allow_html=True,
+    )
+    img_url = card.get("image_url") or ""
+    img_data = cached_image_bytes(img_url) if img_url else None
+    if img_data:
+        st.image(img_data, width="stretch")
+    elif img_url:
+        st.image(img_url, width="stretch")
+    else:
+        st.markdown(
+            "<div style='height:140px;border-radius:10px;border:1px dashed #2b577d;"
+            "background:linear-gradient(135deg,#102945,#090f1e);display:flex;align-items:center;"
+            "justify-content:center;font-size:36px'>⚡</div>",
+            unsafe_allow_html=True,
+        )
+    st.markdown(f"**{card.get('move_name', 'Key Move')}**")
+    if card.get("caption"):
+        st.caption(card["caption"])
+    if card.get("source_url"):
+        st.caption(f"Visual source: [{card.get('source_label') or 'Link'}]({card['source_url']})")
+    st.markdown("</div>", unsafe_allow_html=True)
+
+
 def render_analysis_output(
     result: dict[str, Any],
     a_name: str,
@@ -402,6 +460,9 @@ def render_analysis_output(
     download_key: str,
     arena_label: str,
     domain_label: str,
+    mode: str = "sports",
+    a_resolved: dict[str, str] | None = None,
+    b_resolved: dict[str, str] | None = None,
 ) -> None:
     if result.get("grounding_note"):
         st.info(result["grounding_note"])
@@ -420,24 +481,22 @@ def render_analysis_output(
             f"<div style='width:{d_p}%;background:#64748b' title='Draw {d_p}%'></div>" if d_p > 0 else ""
         )
         draw_label = f"<span>Draw: {d_p:.1f}%</span>" if d_p > 0 else ""
-        st.markdown(
-            f"""
-            <div class="prob-wrap">
-                <div style="display:flex;justify-content:space-between;font-size:13px;font-weight:700">
-                    <span style="color:#5be6ff">{html.escape(a_name)}: {a_p:.1f}%</span>
-                    {draw_label}
-                    <span style="color:#c4b5fd">{html.escape(b_name)}: {b_p:.1f}%</span>
-                </div>
-                <div class="prob-bar">
-                    <div style="width:{a_p}%;background:linear-gradient(90deg,#0ea5e9,#35d9ff)"></div>
-                    {draw_segment}
-                    <div style="width:{b_p}%;background:linear-gradient(90deg,#8b5cf6,#a78bfa)"></div>
-                </div>
-                <div class="muted">Basis: {html.escape(metrics.get('basis_label', 'Qualitative AI Estimate'))}</div>
-            </div>
-            """,
-            unsafe_allow_html=True,
+        prob_html = (
+            f"<div class='prob-wrap'>"
+            f"<div style='display:flex;justify-content:space-between;font-size:13px;font-weight:700'>"
+            f"<span style='color:#5be6ff'>{html.escape(a_name)}: {a_p:.1f}%</span>"
+            f"{draw_label}"
+            f"<span style='color:#c4b5fd'>{html.escape(b_name)}: {b_p:.1f}%</span>"
+            f"</div>"
+            f"<div class='prob-bar'>"
+            f"<div style='width:{a_p}%;background:linear-gradient(90deg,#0ea5e9,#35d9ff)'></div>"
+            f"{draw_segment}"
+            f"<div style='width:{b_p}%;background:linear-gradient(90deg,#8b5cf6,#a78bfa)'></div>"
+            f"</div>"
+            f"<div class='muted'>Basis: {html.escape(metrics.get('basis_label', 'Qualitative AI Estimate'))}</div>"
+            f"</div>"
         )
+        st.markdown(prob_html, unsafe_allow_html=True)
 
         m1, m2, m3 = st.columns(3)
         with m1:
@@ -463,6 +522,35 @@ def render_analysis_output(
         edges = metrics.get("key_edges") or []
         if edges:
             st.markdown(" ".join(f"<span class='pill'>⚡ {html.escape(e)}</span>" for e in edges), unsafe_allow_html=True)
+
+    # Visual Matchup & Decisive Moves Gallery (free public APIs: AniList/Fandom/Wikipedia/Commons)
+    import json as _json
+
+    with st.spinner("Loading move & matchup visuals..."):
+        visuals = cached_move_visuals(
+            mode=mode,
+            domain=domain_label,
+            a_name=a_name,
+            b_name=b_name,
+            metrics_json=_json.dumps(metrics or {}, sort_keys=True),
+            a_resolved=a_resolved,
+            b_resolved=b_resolved,
+        )
+    cards_a = visuals.get("side_a") or []
+    cards_b = visuals.get("side_b") or []
+    if cards_a or cards_b:
+        st.markdown(
+            "<div class='section-title'>🎬 Visual Matchup &amp; Signature Moves in Action</div>"
+            "<div class='muted'>Retrieved automatically from public character, wiki, and sports photography sources (no paid Gemini image quota required).</div>",
+            unsafe_allow_html=True,
+        )
+        col_va, col_vb = st.columns(2, gap="large")
+        with col_va:
+            for mv in cards_a:
+                _render_move_card(mv, "fighter-card-a", "SIDE A MOVE")
+        with col_vb:
+            for mv in cards_b:
+                _render_move_card(mv, "fighter-card-b", "SIDE B MOVE")
 
     st.markdown("<div class='section-title'>Full Intelligence Report</div>", unsafe_allow_html=True)
     st.markdown(clean_text)
@@ -518,7 +606,7 @@ if "session_api_key" not in st.session_state:
 if "session_model" not in st.session_state:
     st.session_state.session_model = resolve_gemini_config(secrets_obj=st.secrets)["model"]
 if "use_grounding" not in st.session_state:
-    st.session_state.use_grounding = True
+    st.session_state.use_grounding = False
 if "conn_test_result" not in st.session_state:
     st.session_state.conn_test_result = None
 
@@ -577,7 +665,11 @@ with st.sidebar:
             key="session_model",
             help="Use gemini-3.5-flash-lite (recommended fast default) or gemini-3.8-flash.",
         )
-        st.checkbox("Enable Google Search grounding", key="use_grounding")
+        st.checkbox(
+            "Enable Google Search grounding (requires Search quota)",
+            key="use_grounding",
+            help="Free-tier keys often have 0 Search grounding quota; leave unchecked for fast standard generation.",
+        )
 
         if st.button("🔌 TEST API CONNECTION", width="stretch", key="sidebar_test_api"):
             live_cfg = resolve_gemini_config(
@@ -835,6 +927,8 @@ elif page == "Real Sports Lab":
                     "b": b_name.strip(),
                     "sport": sport,
                     "supports_draw": supports_draw,
+                    "a_resolved": a_resolved,
+                    "b_resolved": b_resolved,
                 }
             else:
                 with st.spinner("Researching live sources with Gemini..."):
@@ -868,6 +962,8 @@ elif page == "Real Sports Lab":
                         "b": b_name.strip(),
                         "sport": sport,
                         "supports_draw": supports_draw,
+                        "a_resolved": a_resolved,
+                        "b_resolved": b_resolved,
                     }
                     st.session_state.reports.insert(
                         0,
@@ -894,6 +990,9 @@ elif page == "Real Sports Lab":
             download_key="dl_sports_live",
             arena_label="Sports",
             domain_label=saved["sport"],
+            mode="sports",
+            a_resolved=saved.get("a_resolved"),
+            b_resolved=saved.get("b_resolved"),
         )
         st.caption(
             "Image lookup and AI analysis are separate: a Wikipedia thumbnail identifies the entity, not current roster or form. "
@@ -988,6 +1087,8 @@ elif page == "Anime & Fictional Battles":
                     "a": a_name.strip(),
                     "b": b_name.strip(),
                     "typ": typ,
+                    "a_resolved": a_resolved,
+                    "b_resolved": b_resolved,
                 }
             else:
                 with st.spinner("Researching canon feats & counters with Gemini..."):
@@ -1025,6 +1126,8 @@ elif page == "Anime & Fictional Battles":
                         "a": a_name.strip(),
                         "b": b_name.strip(),
                         "typ": typ,
+                        "a_resolved": a_resolved,
+                        "b_resolved": b_resolved,
                     }
                     st.session_state.reports.insert(
                         0,
@@ -1051,6 +1154,9 @@ elif page == "Anime & Fictional Battles":
             download_key="dl_fiction_live",
             arena_label="Anime / Fiction",
             domain_label=saved["typ"],
+            mode="fiction",
+            a_resolved=saved.get("a_resolved"),
+            b_resolved=saved.get("b_resolved"),
         )
         st.caption(
             "Fictional battle percentages are subjective interpretations of documented feats and declared assumptions, "

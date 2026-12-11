@@ -6,6 +6,7 @@ import html
 import json
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import requests
@@ -17,10 +18,10 @@ DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 SUPPORTED_GEMINI_MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-3.5-flash",
+    "gemini-flash-lite-latest",
     "gemini-3.8-flash",
-    "gemini-flash-latest",
 ]
-DEPRECATED_GEMINI_MODELS = {"gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"}
+DEPRECATED_GEMINI_MODELS = {"gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash", "gemini-flash-latest"}
 
 SPORTS: dict[str, str] = {
     "Football / Soccer": "⚽",
@@ -392,7 +393,7 @@ def _clean_anilist_desc(text: str) -> str:
 
 
 def anilist_search(name: str, limit: int = 5) -> list[dict[str, str]]:
-    """Query AniList public GraphQL API for anime/manga character portraits and bios."""
+    """Query AniList public GraphQL API for anime/manga character portraits, series banners, and bios."""
     query_name = (name or "").strip()
     if not query_name:
         return []
@@ -404,6 +405,9 @@ def anilist_search(name: str, limit: int = 5) -> list[dict[str, str]]:
         "      image { large medium }"
         "      siteUrl"
         "      description(asHtml: false)"
+        "      media(perPage: 2, sort: POPULARITY_DESC) {"
+        "        nodes { title { english romaji } bannerImage coverImage { extraLarge } siteUrl }"
+        "      }"
         "    }"
         "  }"
         "}"
@@ -425,7 +429,17 @@ def anilist_search(name: str, limit: int = 5) -> list[dict[str, str]]:
             alts = [a for a in (name_obj.get("alternative") or []) if a]
             img_obj = ch.get("image") or {}
             img_url = img_obj.get("large") or img_obj.get("medium") or ""
-            subtitle = "AniList Character"
+            media_nodes = (ch.get("media") or {}).get("nodes") or []
+            series_title = ""
+            banner_image = ""
+            cover_image = ""
+            if media_nodes:
+                m0 = media_nodes[0] or {}
+                t_obj = m0.get("title") or {}
+                series_title = t_obj.get("english") or t_obj.get("romaji") or ""
+                banner_image = m0.get("bannerImage") or ""
+                cover_image = (m0.get("coverImage") or {}).get("extraLarge") or ""
+            subtitle = f"AniList · {series_title}" if series_title else "AniList Character"
             if alts:
                 subtitle = f"AniList · AKA {', '.join(alts[:2])}"
             results.append(
@@ -436,6 +450,8 @@ def anilist_search(name: str, limit: int = 5) -> list[dict[str, str]]:
                     "image_url": img_url,
                     "url": ch.get("siteUrl") or "",
                     "description": _clean_anilist_desc(ch.get("description") or ""),
+                    "series_title": series_title,
+                    "banner_image": banner_image or cover_image,
                 }
             )
         return results
@@ -587,6 +603,264 @@ def resolve_entity_candidates(
     return wiki_search(clean, sport_hint=sport_hint, limit=limit)
 
 
+FANDOM_HOST_MAP: dict[str, str] = {
+    "one piece": "onepiece.fandom.com",
+    "naruto": "naruto.fandom.com",
+    "boruto": "naruto.fandom.com",
+    "jujutsu kaisen": "jujutsu-kaisen.fandom.com",
+    "dragon ball": "dragonball.fandom.com",
+    "bleach": "bleach.fandom.com",
+    "demon slayer": "kimetsu-no-yaiba.fandom.com",
+    "kimetsu no yaiba": "kimetsu-no-yaiba.fandom.com",
+    "attack on titan": "attackontitan.fandom.com",
+    "my hero academia": "myheroacademia.fandom.com",
+    "haikyuu": "haikyuu.fandom.com",
+    "haikyu": "haikyuu.fandom.com",
+    "hunter x hunter": "hunterxhunter.fandom.com",
+    "chainsaw man": "chainsaw-man.fandom.com",
+    "solo leveling": "solo-leveling.fandom.com",
+    "tekken": "tekken.fandom.com",
+    "street fighter": "streetfighter.fandom.com",
+    "mortal kombat": "mortalkombat.fandom.com",
+    "blue lock": "bluelock.fandom.com",
+    "kuroko": "kurokonobasuke.fandom.com",
+    "black clover": "blackclover.fandom.com",
+    "fairy tail": "fairytail.fandom.com",
+    "fullmetal alchemist": "fma.fandom.com",
+    "tokyo ghoul": "tokyoghoul.fandom.com",
+    "marvel": "marvel.fandom.com",
+    "dc": "dc.fandom.com",
+}
+
+
+def _resolve_fandom_hosts(series_name: str) -> list[str]:
+    clean = (series_name or "").strip().lower()
+    if not clean:
+        return []
+    hosts: list[str] = []
+    for key, host in FANDOM_HOST_MAP.items():
+        if key in clean or clean in key:
+            if host not in hosts:
+                hosts.append(host)
+    if not hosts:
+        slug = re.sub(r"[^a-z0-9]+", "", clean)
+        if len(slug) >= 3:
+            hosts.append(f"{slug}.fandom.com")
+        hyphen = re.sub(r"[^a-z0-9]+", "-", clean).strip("-")
+        if len(hyphen) >= 3 and f"{hyphen}.fandom.com" not in hosts:
+            hosts.append(f"{hyphen}.fandom.com")
+    return hosts
+
+
+def search_fandom_move_image(series_name: str, move_query: str) -> dict[str, str] | None:
+    """Query Fandom MediaWiki API for an anime/game move or technique image."""
+    q = (move_query or "").strip()
+    if not q:
+        return None
+    for host in _resolve_fandom_hosts(series_name)[:2]:
+        try:
+            resp = requests.get(
+                f"https://{host}/api.php",
+                params={
+                    "action": "query",
+                    "generator": "search",
+                    "gsrsearch": q,
+                    "gsrlimit": 4,
+                    "prop": "pageimages|info",
+                    "pithumbsize": 640,
+                    "inprop": "url",
+                    "format": "json",
+                },
+                timeout=(3, 6),
+                headers={"User-Agent": "RAN-NEETI/2.0 (educational project)"},
+            )
+            if not resp.ok:
+                continue
+            pages = resp.json().get("query", {}).get("pages", {})
+            for p in sorted(pages.values(), key=lambda x: x.get("index", 999)):
+                thumb = (p.get("thumbnail") or {}).get("source") or ""
+                if not thumb:
+                    continue
+                low = thumb.lower()
+                if any(bad in low for bad in ("site-logo", "wordmark", "placeholder", ".svg")):
+                    continue
+                return {
+                    "image_url": thumb,
+                    "title": p.get("title") or q,
+                    "source_url": p.get("fullurl") or f"https://{host}",
+                    "source_label": host,
+                }
+        except Exception:
+            continue
+    return None
+
+
+def search_commons_action_image(query: str, sport_hint: str = "") -> dict[str, str] | None:
+    """Query Wikimedia Commons for real-world sports action photos matching a move or tactic."""
+    primary_sport = sport_hint.split("/")[0].strip() if sport_hint else ""
+    candidates_q = []
+    if query:
+        candidates_q.append(f"{primary_sport} {query}".strip() if primary_sport else query)
+    if primary_sport:
+        candidates_q.append(f"{primary_sport} match action")
+
+    for q in candidates_q:
+        try:
+            resp = requests.get(
+                "https://commons.wikimedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "generator": "search",
+                    "gsrsearch": q,
+                    "gsrnamespace": 6,
+                    "gsrlimit": 5,
+                    "prop": "imageinfo",
+                    "iiprop": "url|mime",
+                    "iiurlwidth": 720,
+                    "format": "json",
+                },
+                timeout=(3, 7),
+                headers={"User-Agent": "RAN-NEETI/2.0 (educational project)"},
+            )
+            if not resp.ok:
+                continue
+            pages = resp.json().get("query", {}).get("pages", {})
+            for p in sorted(pages.values(), key=lambda x: x.get("index", 999)):
+                ii = (p.get("imageinfo") or [{}])[0]
+                mime = (ii.get("mime") or "").lower()
+                if mime not in ("image/jpeg", "image/png", "image/webp"):
+                    continue
+                img_url = ii.get("thumburl") or ii.get("url") or ""
+                if not img_url:
+                    continue
+                return {
+                    "image_url": img_url,
+                    "title": (p.get("title") or "").replace("File:", ""),
+                    "source_url": ii.get("descriptionurl") or "https://commons.wikimedia.org/",
+                    "source_label": "Wikimedia Commons",
+                }
+        except Exception:
+            continue
+    return None
+
+
+def fetch_image_bytes(url: str) -> bytes | None:
+    """Download thumbnail bytes cleanly with User-Agent so Streamlit renders without hotlink errors."""
+    if not url:
+        return None
+    try:
+        resp = requests.get(
+            url,
+            timeout=(3, 7),
+            headers={"User-Agent": "RAN-NEETI/2.0 (educational project)"},
+        )
+        if resp.ok and len(resp.content) > 200 and resp.headers.get("content-type", "").startswith("image/"):
+            return resp.content
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_single_move_visual(
+    mode: str,
+    domain: str,
+    actor_name: str,
+    series_name: str,
+    move_item: dict[str, str],
+    fallback_entity: dict[str, str] | None,
+) -> dict[str, str]:
+    move_name = str(move_item.get("name") or "Signature Move").strip()
+    search_q = str(move_item.get("search_query") or move_name).strip()
+    caption = str(move_item.get("caption") or "").strip()
+
+    hit: dict[str, str] | None = None
+    if mode == "fiction":
+        if series_name:
+            hit = search_fandom_move_image(series_name, search_q)
+        if not hit:
+            hit = search_fandom_move_image(actor_name, search_q)
+        if not hit:
+            wiki_hits = wiki_search(f"{actor_name} {search_q}", limit=2)
+            for w in wiki_hits:
+                if w.get("image_url"):
+                    hit = {
+                        "image_url": w["image_url"],
+                        "title": w["title"],
+                        "source_url": w["url"],
+                        "source_label": "Wikipedia",
+                    }
+                    break
+        if not hit and fallback_entity:
+            fb_img = fallback_entity.get("banner_image") or fallback_entity.get("image_url") or ""
+            if fb_img:
+                hit = {
+                    "image_url": fb_img,
+                    "title": fallback_entity.get("series_title") or actor_name,
+                    "source_url": fallback_entity.get("url") or "",
+                    "source_label": fallback_entity.get("source") or "Profile",
+                }
+    else:
+        hit = search_commons_action_image(search_q, sport_hint=domain)
+        if not hit and fallback_entity and fallback_entity.get("image_url"):
+            hit = {
+                "image_url": fallback_entity["image_url"],
+                "title": fallback_entity.get("title") or actor_name,
+                "source_url": fallback_entity.get("url") or "",
+                "source_label": fallback_entity.get("source") or "Wikipedia",
+            }
+
+    return {
+        "actor": actor_name,
+        "move_name": move_name,
+        "caption": caption,
+        "image_url": hit["image_url"] if hit else "",
+        "source_url": hit["source_url"] if hit else "",
+        "source_label": hit["source_label"] if hit else "",
+    }
+
+
+def resolve_move_visuals(
+    mode: str,
+    domain: str,
+    a_name: str,
+    b_name: str,
+    metrics: dict[str, Any] | None,
+    a_resolved: dict[str, str] | None = None,
+    b_resolved: dict[str, str] | None = None,
+) -> dict[str, list[dict[str, str]]]:
+    """Resolve up to 2 visual move/action cards per side in parallel using free public APIs."""
+    m = metrics or {}
+    series_a = str(m.get("series_a") or (a_resolved or {}).get("series_title") or "").strip()
+    series_b = str(m.get("series_b") or (b_resolved or {}).get("series_title") or "").strip()
+
+    moves_a = list(m.get("visual_moves_a") or [])[:2]
+    moves_b = list(m.get("visual_moves_b") or [])[:2]
+    if not moves_a:
+        moves_a = [{"name": f"{a_name} Primary Move", "search_query": a_name, "caption": "Primary offensive option"}]
+    if not moves_b:
+        moves_b = [{"name": f"{b_name} Primary Move", "search_query": b_name, "caption": "Primary counter/offensive option"}]
+
+    tasks = []
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for mv in moves_a:
+            tasks.append(("a", pool.submit(_resolve_single_move_visual, mode, domain, a_name, series_a, mv, a_resolved)))
+        for mv in moves_b:
+            tasks.append(("b", pool.submit(_resolve_single_move_visual, mode, domain, b_name, series_b, mv, b_resolved)))
+
+    out_a: list[dict[str, str]] = []
+    out_b: list[dict[str, str]] = []
+    for side, fut in tasks:
+        try:
+            res = fut.result(timeout=12)
+        except Exception:
+            continue
+        if side == "a":
+            out_a.append(res)
+        else:
+            out_b.append(res)
+    return {"side_a": out_a, "side_b": out_b}
+
+
 def build_prompt(
     mode: str,
     domain: str,
@@ -611,7 +885,12 @@ def build_prompt(
         "with keys: side_a_prob (number 0-100), draw_prob (number 0-100, 0 if draws do not apply), "
         "side_b_prob (number 0-100), favored_side (string), confidence (one of: High, Medium, Low), "
         "basis_label (short label like 'Qualitative AI Estimate' or 'Subjective Feat Interpretation'), "
+        "series_a (string, anime/game/franchise name if fictional else ''), "
+        "series_b (string, anime/game/franchise name if fictional else ''), "
+        "visual_moves_a (array of 2 objects for Side A's top moves with keys: name, search_query, caption), "
+        "visual_moves_b (array of 2 objects for Side B's top moves with keys: name, search_query, caption), "
         "and key_edges (array of 3 concise strings). Make sure side_a_prob + draw_prob + side_b_prob == 100. "
+        "Keep search_query short (2-4 keywords like 'Gear 5 Bajrang Gun', 'Rasenshuriken', 'corner kick', 'high pressing'). "
         "Immediately after that block, write the complete Markdown report."
     )
 
@@ -704,11 +983,24 @@ def grounded_analysis(
     try:
         resp = _post(active_model, use_grounding)
 
-        # If configured model is unavailable (404), fall back to DEFAULT_GEMINI_MODEL.
-        if resp.status_code == 404 and active_model != DEFAULT_GEMINI_MODEL:
-            notes.append(f"Model '{active_model}' was unavailable (404); switched automatically to '{DEFAULT_GEMINI_MODEL}'.")
-            active_model = DEFAULT_GEMINI_MODEL
-            resp = _post(active_model, use_grounding)
+        # If configured model is unavailable (404), overloaded (503), or out of quota (429), fall back cleanly.
+        if resp.status_code in (404, 429, 503) and active_model != DEFAULT_GEMINI_MODEL:
+            # First try same model without grounding if grounding caused 429
+            if use_grounding and resp.status_code == 429:
+                retry_same = _post(active_model, False)
+                if retry_same.ok:
+                    resp = retry_same
+                    notes.append(
+                        "Google Search grounding was unavailable or out of quota on this API tier, "
+                        "so this analysis ran using standard Gemini generation without live web search."
+                    )
+            if not resp.ok:
+                notes.append(
+                    f"Model '{active_model}' returned HTTP {resp.status_code}; "
+                    f"switched automatically to '{DEFAULT_GEMINI_MODEL}'."
+                )
+                active_model = DEFAULT_GEMINI_MODEL
+                resp = _post(active_model, False)
 
         # If Google Search grounding tool is rejected or has 0 free-tier quota (400/403/429), retry cleanly without tool.
         if not resp.ok and use_grounding and resp.status_code in (400, 403, 429):
@@ -763,6 +1055,25 @@ def grounded_analysis(
             "grounding_note": " ".join(notes),
         }, None
     except requests.Timeout:
+        if active_model != DEFAULT_GEMINI_MODEL:
+            try:
+                fallback_resp = _post(DEFAULT_GEMINI_MODEL, False)
+                if fallback_resp.ok:
+                    data = fallback_resp.json()
+                    parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                    text = "\n".join(p.get("text", "") for p in parts if p.get("text")).strip()
+                    if text:
+                        return {
+                            "text": text,
+                            "sources": [],
+                            "search_queries": [],
+                            "model": DEFAULT_GEMINI_MODEL,
+                            "grounding_note": (
+                                f"Model '{active_model}' timed out; switched automatically to '{DEFAULT_GEMINI_MODEL}'."
+                            ),
+                        }, None
+            except Exception:
+                pass
         return None, (
             f"The AI service ({active_model}) timed out after 55 seconds. "
             "Try switching to 'gemini-3.5-flash-lite' in the sidebar for faster responses."
@@ -801,6 +1112,10 @@ def parse_metrics_from_report(
                 "favored_side": str(data.get("favored_side") or (a_name if a_prob >= b_prob else b_name)),
                 "confidence": str(data.get("confidence") or "Medium"),
                 "basis_label": str(data.get("basis_label") or "Qualitative AI Estimate"),
+                "series_a": str(data.get("series_a") or ""),
+                "series_b": str(data.get("series_b") or ""),
+                "visual_moves_a": [m for m in (data.get("visual_moves_a") or []) if isinstance(m, dict)][:2],
+                "visual_moves_b": [m for m in (data.get("visual_moves_b") or []) if isinstance(m, dict)][:2],
                 "key_edges": [str(x) for x in (data.get("key_edges") or [])[:4]],
             }, clean_text
         except Exception:
@@ -856,10 +1171,20 @@ This preview uses static sample text to demonstrate layout, Tekken-style cards, 
             "favored_side": a_name,
             "confidence": "Demo Only",
             "basis_label": "Offline UI Preview (Not Live AI)",
+            "series_a": "",
+            "series_b": "",
+            "visual_moves_a": [
+                {"name": "Opening Tempo Blitz", "search_query": a_name, "caption": "Immediate high-speed pressure"},
+                {"name": "Signature Ultimate", "search_query": a_name, "caption": "Peak finisher move"},
+            ],
+            "visual_moves_b": [
+                {"name": "Precision Counter-Strike", "search_query": b_name, "caption": "Punishes recovery frames"},
+                {"name": "Defensive Guard & Trap", "search_query": b_name, "caption": "Controls mid-range spacing"},
+            ],
             "key_edges": [
-                "Live portraits resolved via Jikan / Wikipedia",
+                "Live portraits resolved via AniList / Jikan / Wikipedia",
                 "Interactive move-and-counter layout preview",
-                "Add GEMINI_API_KEY for live Google Search grounding",
+                "Add GEMINI_API_KEY for live Gemini intelligence",
             ],
         }
     else:
@@ -909,10 +1234,20 @@ This preview uses static sample text to demonstrate layout, Tekken-style cards, 
             "favored_side": a_name,
             "confidence": "Demo Only",
             "basis_label": "Offline UI Preview (Not Live AI)",
+            "series_a": "",
+            "series_b": "",
+            "visual_moves_a": [
+                {"name": "High Press Trap", "search_query": "high pressing", "caption": "Forces turnovers in opponent build-up"},
+                {"name": "Set-Piece Overload", "search_query": "corner kick", "caption": "Creates high-percentage box chances"},
+            ],
+            "visual_moves_b": [
+                {"name": "Fast Counter-Attack", "search_query": "counter attack", "caption": "Attacks unsettled defensive lines"},
+                {"name": "Compact Mid-Block", "search_query": "defense tackle", "caption": "Closes central lanes and triggers breaks"},
+            ],
             "key_edges": [
                 "Tekken-style Side A vs Side B entity resolution",
                 "Major tactical moves & counter-play matrix",
-                "Add GEMINI_API_KEY for live Google Search grounding",
+                "Add GEMINI_API_KEY for live Gemini intelligence",
             ],
         }
 
